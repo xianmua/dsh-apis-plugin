@@ -14,3 +14,6 @@
         # 接口服务前缀：域名 + nginx 前缀 + 网关路由段
         # （也可在 apiDir 下 api.cfg 写 baseUrl=... 覆盖，改文件即生效无需重启）
         baseUrl: ""
+        # 开放接口（REST）服务：默认 3088 端口，OpenAI 风格 /v1/chat/completions、/ask、会话查询
+        restEnable: true
+        restPort: 3088

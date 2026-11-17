@@ -88,16 +88,36 @@ apis=
 - path 默认写接口路径（如 `/users/page`）；**跨集合同名接口用「集合名/路径」消歧**（如 `site-a.example.com/users/page`）
 - 安全机制：`DELETE` 需二次确认（首次只返回确认提示，确认后带 `confirm=true` 再调）；写操作返回结果附带警告块
 
+### 开放接口（REST API，默认 3088）
+
+插件自带一个 REST 服务，封装常用的与 DSH 交互的 API，兼容 OpenAI 风格。**浏览器访问 `http://localhost:3088/` 即可查看在线接口文档**（各端点参数与 curl 示例）；「设置 → 开放接口」页可调整服务开关与端口。完全开放、无鉴权，建议仅内网使用。
+
+| 端点 | 用途 |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI 兼容对话补全；`stream: true` 走 SSE 流式；`session_id` 可续接会话多轮；支持 `image_url` / `file` 部件上传图片（png/jpeg/webp/gif，data URL 或 http 地址）与文件（base64 data URL）；`model` 自由填写（`provider/model` 或纯模型名，不做网关目录校验），缺省用 DSH 当前默认模型 |
+| `POST /ask` | 简易任务：`{task, model?, session_id?}` → `{answer, sessionId, status}` |
+| `GET /` | 在线接口文档（浏览器直接访问） |
+| `GET /v1/models` | OpenAI 兼容模型列表（已注册 provider 的模型目录，仅供参考） |
+| `GET /sessions` / `GET /sessions/:id` | 会话列表 / 详情 |
+| `GET /health` | 健康检查 |
+
+```sh
+curl -X POST http://localhost:3088/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"你好"}]}'
+```
+
 ## 排查
 
 dsh 控制台日志：
 
 ```
-[dsh-apis-plugin] loaded; apiDir=/path/to/config, endpoints=N, collections=a.com,b.com
+[dsh-apis-plugin] loaded; apiDir=/path/to/config, endpoints=N, collections=a.com,b.com, rest=on:3088
 ```
 
 - `endpoints=0`：检查 apiDir 是否正确、其下是否有含 apis 的 `*.cfg`
 - 列表与 cfg 不一致：点「扫描」或重启
+- `rest=on:3088` 但接口不通：端口被占用时 listen 会失败，看控制台 `server error` 日志；改端口请到「设置 → 开放接口」（模型不在此配置，接口 `model` 参数缺省用 DSH 当前默认模型）
 
 ## License
 

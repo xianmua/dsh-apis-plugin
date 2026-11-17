@@ -33,6 +33,17 @@ window.__ModuleLoader__.load({
 			.apis-groupHead:hover{background:var(--dsw-alias-bg-layer-2)}
 			.apis-groupName{flex:1;min-width:0;font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 			.apis-groupBody{border-top:.5px solid var(--dsw-alias-border-l2);padding:8px 10px;display:grid;gap:8px}
+			.apis-toggle{flex:none;position:relative;width:34px;height:20px;border-radius:10px;border:0;cursor:pointer;background:var(--dsw-alias-border-l3);transition:background .16s;padding:0}
+			.apis-toggle[data-on="1"]{background:#1a7f37}
+			.apis-toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .16s}
+			.apis-toggle[data-on="1"]::after{transform:translateX(14px)}
+			.apis-method{flex:none;font-size:11px;font-weight:600;line-height:1;padding:3px 6px;border-radius:4px;font-family:ui-monospace,Consolas,monospace}
+			.apis-method[data-m="GET"]{background:#e6f4ea;color:#1a7f37}
+			.apis-method[data-m="POST"]{background:#fff1e0;color:#b25e00}
+			.apis-path{flex:1;min-width:0;font-family:ui-monospace,Consolas,monospace;font-size:13px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+			.apis-doc{display:grid;gap:8px}
+			.apis-docDesc{font-size:13px;color:var(--dsw-alias-label-tertiary);line-height:1.6}
+			.apis-code{font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border-radius:8px;padding:8px 10px;white-space:pre-wrap;word-break:break-all;user-select:all}
 		`;
 		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=dsh-apis-plugin]") === null) {
 			const tag = document.createElement("style");
@@ -174,10 +185,124 @@ window.__ModuleLoader__.load({
 			] });
 		}
 
+		/** 开放接口（REST）文档条目：方法徽标 + 路径 + 说明 + curl 示例 */
+		const REST_DOCS = [
+			{
+				method: "POST", path: "/v1/chat/completions",
+				desc: "OpenAI 兼容对话补全。body：messages（必填，[{role, content}]）、model（可选，自由填写 \"provider/model\" 或纯模型名，缺省用 DSH 当前默认模型）、stream（true 走 SSE 流式）、session_id（可选，传则续接该会话多轮对话）。支持图片与文件部件：{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,…\"}}（png/jpeg/webp/gif，data URL 或 http 地址）、{\"type\":\"file\",\"file\":{\"filename\":\"报告.pdf\",\"file_data\":\"data:application/pdf;base64,…\"}}。",
+				curl: (b) => `curl -X POST ${b}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"messages":[{"role":"user","content":[{"type":"text","text":"这张图里是什么？"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBOR…"}}]}]}'`,
+			},
+			{
+				method: "POST", path: "/ask",
+				desc: "简易任务接口。body：task（必填）、model（可选，自由填写，规则同 chat/completions）、session_id（可选）。返回 { answer, sessionId, status }。",
+				curl: (b) => `curl -X POST ${b}/ask \\\n  -H "Content-Type: application/json" \\\n  -d '{"task":"运行一下测试并总结结果"}'`,
+			},
+			{
+				method: "GET", path: "/v1/models",
+				desc: "OpenAI 兼容模型列表：枚举已注册 provider 的模型目录（仅供参考，model 参数可自由填写任意 provider/model，不限于列表）。",
+				curl: (b) => `curl ${b}/v1/models`,
+			},
+			{
+				method: "GET", path: "/sessions",
+				desc: "会话列表（含活跃与已持久化），返回 id、cwd、createdAt、live、persisted。",
+				curl: (b) => `curl ${b}/sessions`,
+			},
+			{
+				method: "GET", path: "/sessions/:id",
+				desc: "会话详情：header 与当前模型可见面的事件流。",
+				curl: (b) => `curl ${b}/sessions/<sessionId>`,
+			},
+			{
+				method: "GET", path: "/health",
+				desc: "健康检查，返回 { ok, model }。",
+				curl: (b) => `curl ${b}/health`,
+			},
+		];
+
+		function OpenApiSection() {
+			const state = react.useSyncExternalStore(store.subscribe, store.getSnapshot);
+			const [portDraft, setPortDraft] = react.useState(null); // 端口草稿，null 表示未编辑
+			const [openDocs, setOpenDocs] = react.useState({}); // 文档条目展开态（key: path）
+			const ready = state.status === "ready" && state.writable;
+
+			const enabled = state.value?.restEnable !== false;
+			const savedPort = Number(state.value?.restPort ?? 3088);
+			const shownPort = portDraft ?? String(savedPort);
+			const base = `${location.protocol}//${location.hostname}:${savedPort}`;
+
+			/** 端口失焦/回车保存：合法才落盘，配置变更会自动重应用并重启 REST 服务 */
+			async function savePort() {
+				const n = parseInt(shownPort, 10);
+				setPortDraft(null);
+				if (!ready || !form || !Number.isInteger(n) || n < 1 || n > 65535 || n === savedPort) return;
+				try {
+					await form.set("restPort", n);
+				} catch {
+					// 写入被拒时静默结束
+				}
+			}
+
+			async function toggleEnable() {
+				if (!ready || !form) return;
+				try {
+					await form.set("restEnable", !enabled);
+				} catch {
+					// 写入被拒时静默结束
+				}
+			}
+
+			const doc = (d) => {
+				const isOpen = !!openDocs[d.path];
+				return jsxs("div", { className: "apis-group", children: [
+					jsxs("button", {
+						type: "button", className: "apis-groupHead", "aria-expanded": isOpen,
+						onClick: () => setOpenDocs((m) => ({ ...m, [d.path]: !m[d.path] })),
+						children: [
+							jsx(Chevron, { open: isOpen }),
+							jsx("span", { className: "apis-method", "data-m": d.method, children: d.method }),
+							jsx("span", { className: "apis-path", title: d.path, children: d.path }),
+						],
+					}),
+					isOpen && jsxs("div", { className: "apis-groupBody apis-doc", children: [
+						jsx("span", { className: "apis-docDesc", children: d.desc }),
+						jsx("pre", { className: "apis-code", children: d.curl(base) }),
+					] }),
+				] });
+			};
+
+			return jsxs("div", { className: "apis-section", children: [
+				jsxs("div", { className: "apis-row", children: [
+					jsx("div", { className: "apis-label", children: "启用服务" }),
+					jsx("button", {
+						type: "button", className: "apis-toggle", "data-on": enabled ? "1" : "0",
+						"aria-label": "启用开放接口服务", disabled: !ready, onClick: toggleEnable,
+					}),
+					jsx("div", { className: "apis-headText", children:
+						jsx("span", { className: "apis-desc", children: "REST 服务封装常用的与 DSH 交互的 API，兼容 OpenAI 风格；完全开放、无鉴权，建议仅内网使用" }),
+					}),
+				] }),
+				jsxs("div", { className: "apis-row", children: [
+					jsx("div", { className: "apis-label", children: "端口" }),
+					jsx("input", {
+						value: shownPort, disabled: !ready,
+						onChange: (e) => setPortDraft(e.target.value),
+						onBlur: savePort,
+						onKeyDown: (e) => e.key === "Enter" && e.currentTarget.blur(),
+						className: "apis-input", inputMode: "numeric", style: { maxWidth: 160 },
+					}),
+					enabled && jsx("span", { className: "apis-text", style: { border: "none", padding: "6px 0" }, children: base }),
+				] }),
+				enabled && jsx("span", { className: "apis-desc", children: `浏览器访问 ${base}/ 可查看在线接口文档；接口的 model 参数可自由填写任意 provider/model，缺省用 DSH 当前默认模型` }),
+				!enabled
+					? jsx("span", { className: "apis-empty", children: "服务已关闭，开启后可在本页查看接口文档" })
+					: REST_DOCS.map(doc),
+			] });
+		}
+
 		/** 需要的浏览器侧服务：configForms 由 ui-settings 提供，封装 Host settings 的读快照与写字段 */
 		const inject = ["slots", "configForms"];
 
-		/** 注册设置弹窗的「接口管理」菜单项：settings.section 列表槽位，菜单取 {id, order, label}，选中后渲染组件 */
+		/** 注册设置弹窗菜单项：settings.section 列表槽位，菜单取 {id, order, label}，选中后渲染组件 */
 		function apply(ctx) {
 			form = ctx.configForms.get(NS);
 			store = createStore(form.getSnapshot());
@@ -188,6 +313,12 @@ window.__ModuleLoader__.load({
 				order: 30,
 				label: "接口管理",
 			}, ApisSection)));
+			ctx.effect(() => ctx.slots.inject("settings.section", () => ctx.slots.register({
+				name: "settings.section",
+				id: "dsh-apis-plugin-openapi",
+				order: 31,
+				label: "开放接口",
+			}, OpenApiSection)));
 		}
 
 		return { apply, inject };

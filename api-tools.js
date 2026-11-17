@@ -6,6 +6,7 @@
 import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
+import { createRestServer } from './rest-server.js'
 
 // 读取 cfg 文件（key=value 行，# 注释）：host 为集合标识；baseUrl 为服务前缀；
 // apis 为接口列表，支持逗号分隔同行书写，或 apis= 下面逐行一个接口
@@ -140,9 +141,11 @@ export function defineApiPlugin(options) {
     baseUrl: Schema.string().default(defaultBaseUrl), // 接口服务前缀（路径本身已含服务前缀）
     scanToken: Schema.string().default('').volatile(), // 内部字段：客户端「扫描」按钮改写它触发配置变更重应用
     collections: Schema.string().default('').volatile(), // 内部字段：扫描到的集合 JSON [{name, baseUrl, apis}]，客户端只读展示
+    restEnable: Schema.boolean().default(true), // 开放接口（REST）服务开关，变更自动重应用起停
+    restPort: Schema.number().default(3088), // 开放接口（REST）服务端口，默认 3088
   })
 
-  const inject = ['tools', 'settings']
+  const inject = ['tools', 'settings', 'agents', 'sessions', 'agentDefaultModel']
 
   function apply(ctx, config) {
     const prefix = config.toolPrefix || toolPrefix
@@ -199,6 +202,17 @@ export function defineApiPlugin(options) {
         console.error(`[${ns}] rescan error:`, err)
       }
     }), `${ns}: volatile rescan`)
+
+    // REST 开放接口服务（默认 3088）：封装与 DSH 交互的常用 API（OpenAI 风格 /v1/chat/completions、/ask、会话查询）。
+    // 开关/端口为普通配置字段，变更触发重应用，这里经 effect 起停（旧连接排空后关闭）
+    if (config.restEnable !== false) {
+      const restServer = createRestServer({ ctx, log: (msg) => console.error(`[${ns}] ${msg}`) })
+      ctx.effect(() => {
+        restServer.listen(config.restPort)
+        console.log(`[${ns}] rest server listening on :${config.restPort}`)
+        return () => new Promise((resolve) => restServer.close(() => resolve()))
+      }, `${ns}: rest server`)
+    }
 
     // 已配置接口目录（按集合分组展示，title 说明集合用途；部署侧静态接口不在任何集合时单独一组）
     function catalogText() {
@@ -309,7 +323,7 @@ export function defineApiPlugin(options) {
       },
     })
 
-    console.log(`[${ns}] loaded; apiDir=${val(config.apiDir) || '(未配置)'}, endpoints=${mergedEndpoints(collections).length}, collections=${collections.map((c) => c.name).join(',') || '(无)'}`)
+    console.log(`[${ns}] loaded; apiDir=${val(config.apiDir) || '(未配置)'}, endpoints=${mergedEndpoints(collections).length}, collections=${collections.map((c) => c.name).join(',') || '(无)'}, rest=${config.restEnable !== false ? `on:${config.restPort}` : 'off'}`)
   }
 
   return { Config, inject, apply }
