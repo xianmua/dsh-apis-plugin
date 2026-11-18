@@ -6,6 +6,8 @@
 // 传 session_id 则经 agents.resume 续接既有会话（多轮）。完全开放、无鉴权，仅建议内网使用。
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { rm } from 'node:fs/promises'
+import { dirname, basename } from 'node:path'
 
 /** 带 HTTP 状态码的业务错误 */
 class HttpError extends Error {
@@ -17,7 +19,7 @@ class HttpError extends Error {
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 }
 
@@ -255,6 +257,16 @@ export function createRestServer({ ctx, log = () => {} }) {
     return sel ? `${sel.provider}/${sel.model}` : ''
   }
 
+  /** 取一个可操作的 live agent：优先复用活跃实例，否则临时 resume（返回 dispose 供调用方决定是否释放） */
+  const withAgent = async (sid) => {
+    const agents = ctx.get('agents')
+    if (!agents) throw new HttpError(503, 'agents service is not ready')
+    const live = agents.get(sid)
+    if (live) return { agent: live, dispose: null }
+    const handle = await agents.resume({ resumeSessionId: sid })
+    return { agent: handle.agent, dispose: () => handle.dispose() }
+  }
+
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const path = url.pathname.replace(/\/+$/, '') || '/'
@@ -263,14 +275,62 @@ export function createRestServer({ ctx, log = () => {} }) {
       return res.end()
     }
     try {
-      // 接口文档落地页：浏览器直接访问 http://host:3088/ 展示
+      // 接口文档落地页：浏览器直接访问 http://host:3088/ 展示（?lang=zh/en 强制指定，否则按 Accept-Language 判定）
       if (req.method === 'GET' && path === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...CORS })
-        return res.end(renderDocsHtml())
+        return res.end(renderDocsHtml(req.headers['accept-language'] ?? '', url.searchParams.get('lang')))
       }
 
       // 健康检查
       if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, model: modelOf() })
+
+      // 技能列表：指定会话可见的用户可调用技能（/name 形式，冷会话可读）。
+      // 服务是惰性激活的：web UI 用过技能菜单后可达；解析不到时再试 agent 作用域。
+      if (req.method === 'GET' && path === '/skills') {
+        const sessionId = url.searchParams.get('session_id')
+        if (!sessionId) throw new HttpError(400, 'session_id query parameter is required')
+        let catalog = ctx.get('sessionSkillCatalog')
+        if (!catalog?.list) {
+          try {
+            const handle = await ctx.get('agents').resume({ resumeSessionId: sessionId })
+            try { catalog = handle.agent.ctx?.get?.('sessionSkillCatalog') } finally { await handle.dispose() }
+          } catch { /* resume 失败按服务不可用处理 */ }
+        }
+        if (!catalog?.list) throw new HttpError(503, 'sessionSkillCatalog service is not available（在 web UI 打开一次「+ → 技能」后重试）')
+        const { skills } = await catalog.list({ sessionId }, new AbortController().signal)
+        return json(res, 200, { object: 'list', data: skills })
+      }
+
+      // 设置目标：为会话创建并武装长期目标（目标驱动器会自动推进轮次）；agent 保持活跃以驱动目标
+      if (req.method === 'POST' && /^\/sessions\/[^/]+\/goal$/.test(path)) {
+        const sid = decodeURIComponent(path.split('/')[2])
+        const body = await readBody(req)
+        const objective = typeof body.objective === 'string' ? body.objective.trim() : ''
+        if (!objective) throw new HttpError(400, 'objective is required')
+        const goals = ctx.get('goals')
+        if (!goals?.create) throw new HttpError(503, 'goals service is not available')
+        const { agent } = await withAgent(sid)
+        const view = goals.create(agent, { objective, ...(Number.isFinite(body.maxGoalRounds) ? { maxGoalRounds: body.maxGoalRounds } : {}) })
+        return json(res, 200, { sessionId: sid, goal: view })
+      }
+
+      // 压缩上下文：手动触发会话压缩（即「指令 → 压缩」）。compaction 服务封闭在 dsh-base
+      // 子作用域，从插件 ctx 不可达，故走 commands 命令总线（与 UI 完全同路径）触发 /compact
+      if (req.method === 'POST' && /^\/sessions\/[^/]+\/compact$/.test(path)) {
+        const sid = decodeURIComponent(path.split('/')[2])
+        const commands = ctx.get('commands')
+        const compaction = ctx.get('compaction')
+        if (!commands?.execute && !compaction?.compactNow) throw new HttpError(503, 'neither commands nor compaction service is available')
+        const { agent, dispose } = await withAgent(sid)
+        try {
+          const result = commands?.execute
+            ? await commands.execute(agent, '/compact', [], new AbortController().signal)
+            : await compaction.compactNow(agent, new AbortController().signal)
+          return json(res, 200, { sessionId: sid, compacted: result != null, ...(result && typeof result === 'object' ? { result } : {}) })
+        } finally {
+          await dispose?.()
+        }
+      }
 
       // OpenAI 兼容：模型列表（枚举全部已注册 provider 的模型目录，id 形如 provider/model）
       if (req.method === 'GET' && path === '/v1/models') {
@@ -390,12 +450,52 @@ export function createRestServer({ ctx, log = () => {} }) {
         const query = ctx.get('sessionQuery')
         if (!query) throw new HttpError(503, 'sessionQuery service is not available')
         const sid = decodeURIComponent(path.split('/')[2])
-        const observation = await query.observeSession(sid)
+        let observation
+        try {
+          observation = await query.observeSession(sid)
+        } catch (err) {
+          throw new HttpError(404, `session "${sid}" not found or unreadable: ${err instanceof Error ? err.message : String(err)}`)
+        }
         return json(res, 200, {
           id: sid,
           header: observation.header,
           events: observation.events,
         })
+      }
+
+      // 会话删除：删持久化日志目录 + 工作区账目摘除（搜索索引自动 reconcile），不可恢复。
+      // 本启动周期内打开过（活跃）的会话会被 agent 回写日志，拒绝删除。
+      if (req.method === 'DELETE' && /^\/sessions\/[^/]+$/.test(path)) {
+        const sid = decodeURIComponent(path.split('/')[2])
+        if (ctx.get('agents')?.get(sid)) throw new HttpError(409, `session "${sid}" is live in this run and cannot be deleted`)
+        const sp = ctx.get('sessionPersistence')
+        if (!sp) throw new HttpError(503, 'sessionPersistence service is not available')
+        const snap = await sp.stat(sid)
+        if (!snap) throw new HttpError(404, `session "${sid}" not found`)
+        const warnings = []
+        let removed
+        // 产物路径：优先 stat 的 location，缺失时回退具体后端的 locate(header)
+        let artifact = snap.location?.path
+        if (!artifact && snap.header && typeof sp.locate === 'function') {
+          try { artifact = sp.locate(snap.header)?.path } catch { /* 定位失败按无产物处理 */ }
+        }
+        if (artifact) {
+          const dir = dirname(artifact)
+          const name = basename(dir)
+          // 守卫：会话目录名必须与 id 对应（兼容 "session-" 前缀两种形态），形态不匹配时绝不递归删除
+          if (name === sid || name === sid.replace(/^session-/, '') || name === `session-${sid.replace(/^session-/, '')}`) {
+            await rm(dir, { recursive: true, force: true })
+            removed = dir
+          } else {
+            warnings.push(`artifact directory "${name}" does not match session id, deletion skipped`)
+          }
+        }
+        try {
+          await ctx.get('workspaceRegistry')?.detachSession?.(sid)
+        } catch (err) {
+          warnings.push(`workspace detach failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+        return json(res, 200, { id: sid, deleted: true, ...(removed ? { removed } : {}), ...(warnings.length ? { warnings } : {}) })
       }
 
       json(res, 404, { error: { message: `no route: ${req.method} ${path}` } })
@@ -410,11 +510,21 @@ export function createRestServer({ ctx, log = () => {} }) {
   return server
 }
 
-/** 接口文档条目：与 client.js「开放接口」页保持同一份内容口径 */
+/** 接口文档条目：与 client.js「开放接口」页保持同一份内容口径；en 为英文版文案（i18n，落地页按 Accept-Language 切换） */
 const DOCS = [
   {
     method: 'POST', path: '/v1/chat/completions',
     desc: 'OpenAI 兼容对话补全。请求完成后返回完整的 chat.completion 对象；错误时返回 502 与 error 对象。支持图片、文件与切换模型。',
+    en: {
+      desc: 'OpenAI-compatible chat completion. Returns the full chat.completion object when the task finishes; errors return 502 with an error object. Supports images, files and model selection.',
+      params: [
+        ['messages', 'Required. Message array [{role, content}]; content is a string or an array of content parts; user messages may contain image_url / file parts'],
+        ['model', 'Optional. Free-form model: "provider/model" routes exactly (e.g. id456/glm-5.3-flash); a bare model name follows the default provider; if omitted, the DSH current default model is used. No gateway catalog validation'],
+        ['stream', 'Optional. When true, responds with SSE streaming of the process and result: text deltas in delta.content, reasoning in delta.reasoning_content, tool calls in delta.tool_calls, tool results in the top-level dsh field ({type:"tool_result", callId, content}), terminated by data: [DONE]'],
+        ['session_id', 'Optional. Pass a previously returned dsh_session_id to continue the same conversation (multi-turn)'],
+      ],
+      extra: 'Image part (data URL or http(s) URL; png/jpeg/webp/gif): {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}; file part (base64 data URL, any type): {"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,..."}}',
+    },
     params: [
       ['messages', '必填。消息数组 [{role, content}]；content 为字符串或内容块数组，用户消息可含 image_url / file 部件'],
       ['model', '可选。模型自由填写："provider/model" 精确路由（如 id456/glm-5.3-flash），纯模型名跟随默认 provider；缺省用 DSH 当前默认模型。不做网关目录校验'],
@@ -427,6 +537,14 @@ const DOCS = [
   {
     method: 'POST', path: '/ask',
     desc: '简易任务接口：提交一段任务文本，等待 agent 执行完成后一次性返回结果。',
+    en: {
+      desc: 'Simple task endpoint: submit a task text, wait for the agent to finish, then get the result in one response.',
+      params: [
+        ['task', 'Required. Task text'],
+        ['model', 'Optional. Model routing, same rules as /v1/chat/completions (free-form; defaults to the DSH current default model)'],
+        ['session_id', 'Optional. Continue an existing session'],
+      ],
+    },
     params: [
       ['task', '必填。任务文本'],
       ['model', '可选。模型路由，规则同 /v1/chat/completions（自由填写，缺省用 DSH 当前默认模型）'],
@@ -438,63 +556,147 @@ const DOCS = [
   {
     method: 'GET', path: '/v1/models',
     desc: 'OpenAI 兼容模型列表：枚举全部已注册 provider 的模型目录（仅供参考，model 参数可直接自由填写任意 provider/model，不限于列表）。',
+    en: { desc: 'OpenAI-compatible model list: enumerates the model catalog of all registered providers (for reference only — the model parameter accepts any free-form provider/model, not limited to this list).' },
     curl: `curl __BASE__/v1/models`,
   },
   {
     method: 'GET', path: '/sessions',
     desc: '会话列表（含活跃与已持久化），返回 id、cwd、createdAt、live、persisted。',
+    en: { desc: 'Session list (live and persisted), returns id, cwd, createdAt, live, persisted.' },
     curl: `curl __BASE__/sessions`,
   },
   {
     method: 'GET', path: '/sessions/:id',
     desc: '会话详情：header 与当前模型可见面的事件流。',
+    en: { desc: 'Session detail: header and the event stream as visible to the current model.' },
     curl: `curl __BASE__/sessions/<sessionId>`,
+  },
+  {
+    method: 'DELETE', path: '/sessions/:id',
+    desc: '永久删除会话（不可恢复）：删除持久化日志目录并从工作区账目摘除，搜索索引自动同步。本启动周期内打开过的活跃会话返回 409 拒绝；部分清理失败时 deleted 仍为 true，但附带 warnings。',
+    en: { desc: 'Permanently delete a session (irreversible): removes the persisted log directory and detaches it from the workspace registry; the search index syncs automatically. Sessions opened during this run return 409 and are refused; if partial cleanup fails, deleted is still true but warnings are attached.' },
+    curl: `curl -X DELETE __BASE__/sessions/<sessionId>`,
   },
   {
     method: 'GET', path: '/health',
     desc: '健康检查，返回 { ok, model }。',
+    en: { desc: 'Health check, returns { ok, model }.' },
     curl: `curl __BASE__/health`,
+  },
+  {
+    method: 'GET', path: '/skills',
+    desc: '技能列表：指定会话可见的用户可调用技能（即「+ → 技能」清单，/name 形式）。冷会话可读，不唤醒 agent。',
+    en: {
+      desc: 'Skill list: user-invocable skills visible to the given session (the "+ → Skills" list, /name form). Works on cold sessions without waking the agent.',
+      params: [['session_id', 'Required. Session id (the skill catalog is filtered by the session cwd and preset)']],
+    },
+    params: [['session_id', '必填。会话 id（技能目录按会话的 cwd 与预设过滤）']],
+    curl: `curl "__BASE__/skills?session_id=<sessionId>"`,
+  },
+  {
+    method: 'POST', path: '/sessions/:id/goal',
+    desc: '设置目标：为会话创建并武装一个长期目标（即「+ → 目标」），目标驱动器会自动推进轮次直至完成或轮次用尽。agent 将保持活跃以驱动目标；maxGoalRounds 限制最大轮数。',
+    en: {
+      desc: 'Set goal: creates and arms a long-term goal for the session (the "+ → Goal" feature); the goal driver advances rounds automatically until done or maxGoalRounds is reached. The agent stays alive to drive the goal.',
+      params: [
+        ['objective', 'Required. Goal description text'],
+        ['maxGoalRounds', 'Optional. Max round limit; defaults to the service default'],
+      ],
+    },
+    params: [
+      ['objective', '必填。目标描述文本'],
+      ['maxGoalRounds', '可选。最大轮数上限，缺省用服务默认值'],
+    ],
+    curl: `curl -X POST __BASE__/sessions/<sessionId>/goal \\\n  -H "Content-Type: application/json" \\\n  -d '{"objective":"把 docs 目录下所有接口补全示例","maxGoalRounds":3}'`,
+  },
+  {
+    method: 'POST', path: '/sessions/:id/compact',
+    desc: '压缩上下文（即「指令 → 压缩」）：手动触发会话压缩，把以上对话内容折叠为摘要以释放上下文窗口。',
+    en: { desc: 'Compact context (the "/compact" command): manually trigger session compaction, folding prior conversation into a summary to free the context window.' },
+    curl: `curl -X POST __BASE__/sessions/<sessionId>/compact`,
   },
 ]
 
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
-/** 渲染文档落地页（静态 HTML + 内联样式；__BASE__ 占位由页面脚本按实际 origin 替换） */
-function renderDocsHtml() {
-  const cards = DOCS.map((d) => `
-  <section class="card">
-    <div class="head"><span class="method ${d.method}">${d.method}</span><code class="path">${d.path}</code></div>
-    <p class="desc">${d.desc}</p>
-    ${d.params ? `<table><tr><th>参数</th><th>说明</th></tr>${d.params.map(([n, t]) => `<tr><td><code>${n}</code></td><td>${t}</td></tr>`).join('')}</table>` : ''}
-    ${d.extra ? `<p class="desc">${esc(d.extra)}</p>` : ''}
-    ${d.resp ? `<div class="label">响应示例</div><pre class="code">${esc(d.resp)}</pre>` : ''}
-    <div class="label">调用示例</div><pre class="code">${esc(d.curl)}</pre>
-  </section>`).join('')
+/** 渲染文档落地页（静态 HTML + 内联样式；__BASE__ 占位由页面脚本按实际 origin 替换）。
+ * 双语：acceptLanguage 与 langOverride（?lang=zh/en）判定显示语言 */
+function renderDocsHtml(acceptLanguage = '', langOverride = '') {
+  const lang = langOverride === 'zh' || langOverride === 'en'
+    ? langOverride
+    : /^en\b|,\s*en\b/i.test(acceptLanguage) && !/^zh|,\s*zh/i.test(acceptLanguage) ? 'en' : 'zh'
+  const en = lang === 'en'
+  const T = en
+    ? {
+        title: 'DSH Open API Docs', h1: 'DSH Open API',
+        sub: 'Common DSH interaction APIs with OpenAI-compatible endpoints · dsh-apis-plugin',
+        model: 'Current model', unknown: 'unknown', failed: 'failed',
+        warn: '⚠️ This service is fully open with no authentication — do not expose it to the public network; intranet use is recommended.',
+        params: 'Parameter', desc: 'Description', resp: 'Response example', example: 'Example',
+        foot: 'Toggle the service and port in DSH "Settings → Open API"; the model parameter accepts any free-form provider/model beyond the listed catalog; each chat creates its own session unless session_id is passed for multi-turn.',
+        switch: '中文',
+        switchLang: 'zh',
+      }
+    : {
+        title: 'DSH 开放接口文档', h1: 'DSH 开放接口',
+        sub: '封装常用的与 DSH 交互的 API，兼容 OpenAI 风格 · dsh-apis-plugin',
+        model: '当前模型', unknown: '未知', failed: '获取失败',
+        warn: '⚠️ 本服务完全开放、无鉴权，请勿暴露到公网，仅建议内网使用。',
+        params: '参数', desc: '说明', resp: '响应示例', example: '调用示例',
+        foot: '服务开关与端口在 DSH「设置 → 开放接口」中调整；model 参数支持自由填写任意 provider/model，不限于模型列表；每次对话创建独立会话，传 session_id 可多轮续接。',
+        switch: 'English',
+        switchLang: 'en',
+      }
+
+  const cards = DOCS.map((d) => {
+    const loc = en ? { ...d, ...d.en } : d
+    return `
+  <details class="card">
+    <summary><span class="caret">▸</span><span class="method ${d.method}">${d.method}</span><code class="path">${d.path}</code></summary>
+    <div class="body">
+    <p class="desc">${loc.desc}</p>
+    ${loc.params ? `<table><tr><th>${T.params}</th><th>${T.desc}</th></tr>${loc.params.map(([n, t]) => `<tr><td><code>${n}</code></td><td>${t}</td></tr>`).join('')}</table>` : ''}
+    ${loc.extra ? `<p class="desc">${esc(loc.extra)}</p>` : ''}
+    ${d.resp ? `<div class="label">${T.resp}</div><pre class="code">${esc(d.resp)}</pre>` : ''}
+    <div class="label">${T.example}</div><pre class="code">${esc(d.curl)}</pre>
+    </div>
+  </details>`
+  }).join('')
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${lang === 'en' ? 'en' : 'zh-CN'}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSH 开放接口文档</title>
+<title>${T.title}</title>
 <style>
 :root{color-scheme:light dark}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.7 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1f2328;--muted:#6a737d;--border:#e1e4e8;--code-bg:#f0f2f4;--get-bg:#e6f4ea;--get-fg:#1a7f37;--post-bg:#fff1e0;--post-fg:#b25e00}
-@media(prefers-color-scheme:dark){:root{--bg:#14171a;--card:#1d2126;--fg:#e6e8ea;--muted:#9aa4ad;--border:#2d333a;--code-bg:#262b31;--get-bg:#12261a;--get-fg:#4ec46a;--post-bg:#2b2118;--post-fg:#f0964b}}
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1f2328;--muted:#6a737d;--border:#e1e4e8;--code-bg:#f0f2f4;--get-bg:#e6f4ea;--get-fg:#1a7f37;--post-bg:#fff1e0;--post-fg:#b25e00;--del-bg:#fdebea;--del-fg:#cf222e}
+@media(prefers-color-scheme:dark){:root{--bg:#14171a;--card:#1d2126;--fg:#e6e8ea;--muted:#9aa4ad;--border:#2d333a;--code-bg:#262b31;--get-bg:#12261a;--get-fg:#4ec46a;--post-bg:#2b2118;--post-fg:#f0964b;--del-bg:#2d1517;--del-fg:#ff7b72}}
 .wrap{max-width:820px;margin:0 auto;padding:32px 20px 64px}
+.langbar{text-align:right;margin-bottom:-8px}
+.langbar a{color:var(--muted);font-size:12px;text-decoration:none;border:1px solid var(--border);border-radius:999px;padding:3px 10px}
+.langbar a:hover{color:var(--fg)}
 h1{font-size:22px;margin:0 0 4px}
 .sub{color:var(--muted);margin:0 0 16px}
 .meta{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
 .chip{font:12px/1 ui-monospace,Consolas,monospace;background:var(--code-bg);border:1px solid var(--border);border-radius:999px;padding:6px 12px;color:var(--muted)}
 .chip b{color:var(--fg);font-weight:600}
 .warn{background:var(--post-bg);color:var(--post-fg);border-radius:10px;padding:10px 14px;font-size:13px;margin:0 0 20px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px;margin:0 0 14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:0;margin:0 0 10px}
+.card>summary{display:flex;align-items:center;gap:10px;padding:14px 18px;cursor:pointer;list-style:none;user-select:none}
+.card>summary::-webkit-details-marker{display:none}
+.caret{color:var(--muted);font-size:12px;transition:transform .15s;transform-origin:center}
+.card[open]>summary{border-bottom:1px solid var(--border)}
+.card[open]>.caret,.card[open] summary .caret{transform:rotate(90deg)}
+.card .body{padding:6px 18px 16px}
 .head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
 .method{font:600 11px/1 ui-monospace,Consolas,monospace;padding:4px 8px;border-radius:5px}
 .method.GET{background:var(--get-bg);color:var(--get-fg)}
 .method.POST{background:var(--post-bg);color:var(--post-fg)}
+.method.DELETE{background:var(--del-bg);color:var(--del-fg)}
 .path{font:600 14px ui-monospace,Consolas,monospace}
 .desc{color:var(--muted);margin:4px 0 10px}
 table{border-collapse:collapse;width:100%;margin:0 0 10px;font-size:13px}
@@ -508,23 +710,25 @@ td code{font:12px ui-monospace,Consolas,monospace;background:var(--code-bg);bord
 </head>
 <body>
 <div class="wrap">
-  <h1>DSH 开放接口</h1>
-  <p class="sub">封装常用的与 DSH 交互的 API，兼容 OpenAI 风格 · dsh-apis-plugin</p>
+  <div class="langbar"><a href="?lang=${T.switchLang}">${T.switch}</a></div>
+  <h1>${T.h1}</h1>
+  <p class="sub">${T.sub}</p>
   <div class="meta">
     <span class="chip">Base URL <b class="base"></b></span>
-    <span class="chip">当前模型 <b id="model">…</b></span>
+    <span class="chip">${T.model} <b id="model">…</b></span>
   </div>
-  <p class="warn">⚠️ 本服务完全开放、无鉴权，请勿暴露到公网，仅建议内网使用。</p>
+  <p class="warn">${T.warn}</p>
   ${cards}
-  <p class="foot">服务开关与端口在 DSH「设置 → 开放接口」中调整；model 参数支持自由填写任意 provider/model，不限于模型列表；每次对话创建独立会话，传 session_id 可多轮续接。</p>
+  <p class="foot">${T.foot}</p>
 </div>
 <script>
   var base = location.origin;
+  var T = { unknown: '${T.unknown}', failed: '${T.failed}' };
   document.querySelectorAll('.base').forEach(function (el) { el.textContent = base });
   document.querySelectorAll('.code').forEach(function (el) { el.textContent = el.textContent.split('__BASE__').join(base) });
   fetch(base + '/health').then(function (r) { return r.json() }).then(function (d) {
-    document.getElementById('model').textContent = d.model || '未知';
-  }).catch(function () { document.getElementById('model').textContent = '获取失败' });
+    document.getElementById('model').textContent = d.model || T.unknown;
+  }).catch(function () { document.getElementById('model').textContent = T.failed });
 </script>
 </body>
 </html>`

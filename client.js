@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
 			.apis-method{flex:none;font-size:11px;font-weight:600;line-height:1;padding:3px 6px;border-radius:4px;font-family:ui-monospace,Consolas,monospace}
 			.apis-method[data-m="GET"]{background:#e6f4ea;color:#1a7f37}
 			.apis-method[data-m="POST"]{background:#fff1e0;color:#b25e00}
+			.apis-method[data-m="DELETE"]{background:#fdebea;color:#cf222e}
 			.apis-path{flex:1;min-width:0;font-family:ui-monospace,Consolas,monospace;font-size:13px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 			.apis-doc{display:grid;gap:8px}
 			.apis-docDesc{font-size:13px;color:var(--dsw-alias-label-tertiary);line-height:1.6}
@@ -213,9 +214,29 @@ window.__ModuleLoader__.load({
 				curl: (b) => `curl ${b}/sessions/<sessionId>`,
 			},
 			{
+				method: "DELETE", path: "/sessions/:id",
+				desc: "永久删除会话（不可恢复）：删持久化日志目录并从工作区账目摘除，搜索索引自动同步。活跃会话返回 409 拒绝；部分清理失败时 deleted 仍为 true，但附带 warnings。",
+				curl: (b) => `curl -X DELETE ${b}/sessions/<sessionId>`,
+			},
+			{
 				method: "GET", path: "/health",
 				desc: "健康检查，返回 { ok, model }。",
 				curl: (b) => `curl ${b}/health`,
+			},
+			{
+				method: "GET", path: "/skills",
+				desc: "技能列表：指定会话可见的用户可调用技能（/name 形式，同「+ → 技能」清单）。冷会话可读。query：session_id（必填）。",
+				curl: (b) => `curl "${b}/skills?session_id=<sessionId>"`,
+			},
+			{
+				method: "POST", path: "/sessions/:id/goal",
+				desc: "设置目标（同「+ → 目标」）：body：objective（必填）、maxGoalRounds（可选，最大轮数）。目标驱动器会自动推进轮次，agent 保持活跃。",
+				curl: (b) => `curl -X POST ${b}/sessions/<sessionId>/goal \\\n  -H "Content-Type: application/json" \\\n  -d '{"objective":"把 docs 目录下所有接口补全示例","maxGoalRounds":3}'`,
+			},
+			{
+				method: "POST", path: "/sessions/:id/compact",
+				desc: "压缩上下文（同「指令 → 压缩」）：手动触发会话压缩，把以上对话内容折叠为摘要以释放上下文窗口。",
+				curl: (b) => `curl -X POST ${b}/sessions/<sessionId>/compact`,
 			},
 		];
 
