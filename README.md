@@ -94,7 +94,7 @@ apis=
 
 | 端点 | 用途 |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI 兼容对话补全；`stream: true` 走 SSE 流式；`session_id` 可续接会话多轮；支持 `image_url` / `file` 部件上传图片（png/jpeg/webp/gif，data URL 或 http 地址）与文件（base64 data URL）；`model` 自由填写（`provider/model` 或纯模型名，不做网关目录校验），缺省用 DSH 当前默认模型 |
+| `POST /v1/chat/completions` | OpenAI 兼容对话补全；`stream: true` 走 SSE 流式（正文 `delta.content`、思考 `delta.reasoning_content`、工具调用 `delta.tool_calls`、工具结果顶层 `dsh` 字段）；`session_id` 可续接会话多轮；支持 `image_url` / `file` 部件上传图片（png/jpeg/webp/gif，data URL 或 http 地址）与文件（base64 data URL）；`model` 自由填写（`provider/model` 或纯模型名，不做网关目录校验），缺省用 DSH 当前默认模型 |
 | `POST /ask` | 简易任务：`{task, model?, session_id?}` → `{answer, sessionId, status}` |
 | `GET /` | 在线接口文档（浏览器直接访问） |
 | `GET /v1/models` | OpenAI 兼容模型列表（已注册 provider 的模型目录，仅供参考） |

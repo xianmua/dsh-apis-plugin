@@ -189,7 +189,7 @@ window.__ModuleLoader__.load({
 		const REST_DOCS = [
 			{
 				method: "POST", path: "/v1/chat/completions",
-				desc: "OpenAI 兼容对话补全。body：messages（必填，[{role, content}]）、model（可选，自由填写 \"provider/model\" 或纯模型名，缺省用 DSH 当前默认模型）、stream（true 走 SSE 流式）、session_id（可选，传则续接该会话多轮对话）。支持图片与文件部件：{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,…\"}}（png/jpeg/webp/gif，data URL 或 http 地址）、{\"type\":\"file\",\"file\":{\"filename\":\"报告.pdf\",\"file_data\":\"data:application/pdf;base64,…\"}}。",
+				desc: "OpenAI 兼容对话补全。body：messages（必填，[{role, content}]）、model（可选，自由填写 \"provider/model\" 或纯模型名，缺省用 DSH 当前默认模型）、stream（true 走 SSE 流式：正文 delta.content、思考 delta.reasoning_content、工具调用 delta.tool_calls、工具结果顶层 dsh 字段）、session_id（可选，传则续接该会话多轮对话）。支持图片与文件部件：{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,…\"}}（png/jpeg/webp/gif，data URL 或 http 地址）、{\"type\":\"file\",\"file\":{\"filename\":\"报告.pdf\",\"file_data\":\"data:application/pdf;base64,…\"}}。",
 				curl: (b) => `curl -X POST ${b}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"messages":[{"role":"user","content":[{"type":"text","text":"这张图里是什么？"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBOR…"}}]}]}'`,
 			},
 			{

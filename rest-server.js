@@ -160,10 +160,13 @@ function summarize(session, firstSeq) {
 
 /**
  * 驱动一次 agent 任务到结束。content 为 user 消息内容块（文本/图片/文件）；
- * route 为解析后的 { provider, model }；onDelta 提供时订阅 assistant 流式帧转发 text-delta。
+ * route 为解析后的 { provider, model }；handlers 各回调可选：
+ * - onText(text)：正文增量（流式 chunk text-delta）
+ * - onReasoning(text)：思考增量（流式 chunk reasoning-delta）
+ * - onProcess(event)：工具过程事件（轮询 durable 事件流增量：tool_call / tool_result）
  * @returns {Promise<{ text: string, reason: any, sessionId: string }>}
  */
-async function driveTask(ctx, { content, sessionId, route, onDelta }) {
+async function driveTask(ctx, { content, sessionId, route, onText, onReasoning, onProcess }) {
   const agents = ctx.get('agents')
   const sessionsStore = ctx.get('sessions')
   if (!agents || !sessionsStore) throw new HttpError(503, 'DSH agent services are not ready')
@@ -189,13 +192,38 @@ async function driveTask(ctx, { content, sessionId, route, onDelta }) {
   const agent = handle ? handle.agent : agents.get(sid)
 
   const firstSeq = agent.session.seq
-  const disposeStream = onDelta
+  const streaming = onText || onReasoning || onProcess
+  const disposeStream = streaming
     ? ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
         if (subject !== agent) return
         if (frame.type === 'start' || frame.type === 'end') return
         const chunk = frame.chunk
-        if (chunk?.type === 'text-delta' && chunk.text) onDelta(chunk.text)
+        if (chunk?.type === 'text-delta' && chunk.text) onText?.(chunk.text)
+        else if (chunk?.type === 'reasoning-delta' && chunk.text) onReasoning?.(chunk.text)
       })
+    : undefined
+
+  // 工具过程事件：轮询会话事件流增量（事件流无公开订阅 API，200ms 轮询开销可忽略）
+  let cursor = firstSeq
+  const poller = onProcess
+    ? setInterval(() => {
+        try {
+          while (cursor < agent.session.seq) {
+            const event = agent.session.eventAt(cursor)
+            if (!event) break
+            cursor++
+            if (event.type === 'tool/call') {
+              onProcess({ type: 'tool_call', callId: event.data.callId, name: event.data.name, arguments: event.data.arguments })
+            } else if (event.type === 'tool/result') {
+              const m = event.data.message
+              const content = Array.isArray(m?.content)
+                ? m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('')
+                : ''
+              onProcess({ type: 'tool_result', callId: event.data.callId, content: content.slice(0, 800), ...(event.data.error ? { error: event.data.error } : {}) })
+            }
+          }
+        } catch { /* 事件流读取异常时下一轮重试 */ }
+      }, 200)
     : undefined
 
   try {
@@ -208,6 +236,7 @@ async function driveTask(ctx, { content, sessionId, route, onDelta }) {
     await agent.whenIdle()
   } finally {
     disposeStream?.()
+    if (poller) clearInterval(poller)
   }
   const outcome = summarize(agent.session, firstSeq)
   try {
@@ -287,12 +316,22 @@ export function createRestServer({ ctx, log = () => {} }) {
             choices: [{ index: 0, delta, finish_reason: finish ?? null }],
           })
           send(chunkOf({ role: 'assistant' }))
+          let toolIndex = 0
           try {
             await driveTask(ctx, {
               content,
               sessionId: body.session_id,
               route,
-              onDelta: (text) => send(chunkOf({ content: text })),
+              onText: (text) => send(chunkOf({ content: text })),
+              onReasoning: (text) => send(chunkOf({ reasoning_content: text })),
+              onProcess: (event) => {
+                if (event.type === 'tool_call') {
+                  send(chunkOf({ tool_calls: [{ index: toolIndex++, id: event.callId, type: 'function', function: { name: event.name, arguments: event.arguments || '{}' } }] }))
+                } else {
+                  // 工具结果放顶层 dsh 字段（正文增量之外的旁路信息，OpenAI 客户端会忽略未知字段）
+                  send({ ...chunkOf({}), dsh: event })
+                }
+              },
             })
             send(chunkOf({}, 'stop'))
           } catch (err) {
@@ -379,7 +418,7 @@ const DOCS = [
     params: [
       ['messages', '必填。消息数组 [{role, content}]；content 为字符串或内容块数组，用户消息可含 image_url / file 部件'],
       ['model', '可选。模型自由填写："provider/model" 精确路由（如 id456/glm-5.3-flash），纯模型名跟随默认 provider；缺省用 DSH 当前默认模型。不做网关目录校验'],
-      ['stream', '可选。true 时以 SSE 流式返回 chat.completion.chunk 增量，以 data: [DONE] 结束'],
+      ['stream', '可选。true 时以 SSE 流式返回过程与结果：正文增量 delta.content、思考增量 delta.reasoning_content、工具调用 delta.tool_calls、工具结果顶层 dsh 字段（{type:"tool_result", callId, content}），以 data: [DONE] 结束'],
       ['session_id', '可选。传入此前返回的 dsh_session_id 可续接同一会话进行多轮对话'],
     ],
     extra: '图片部件（data URL 或 http(s) 地址，支持 png/jpeg/webp/gif）：{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}；文件部件（base64 data URL，任意类型）：{"type":"file","file":{"filename":"报告.pdf","file_data":"data:application/pdf;base64,..."}}',
