@@ -99,6 +99,7 @@ apis=
 | `GET /` | 在线接口文档（浏览器直接访问） |
 | `GET /v1/models` | OpenAI 兼容模型列表（已注册 provider 的模型目录，仅供参考） |
 | `GET /sessions` / `GET /sessions/:id` | 会话列表 / 详情 |
+| `GET /workspace/sessions` | 工区会话列表：按 cwd、时间范围、live/persisted、origin 筛选；`q` 全文检索（游标分页），`with_title=1` 附带标题 |
 | `DELETE /sessions/:id` | 永久删除会话（日志目录 + 工作区账目摘除，搜索索引自动同步）；活跃会话 409 拒绝，不可恢复 |
 | `GET /skills?session_id=` | 技能列表：指定会话可见的用户可调用技能（冷会话可读） |
 | `POST /sessions/:id/goal` | 设置目标：`{objective, maxGoalRounds?}`，目标驱动器自动推进轮次 |

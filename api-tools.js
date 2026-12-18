@@ -258,7 +258,10 @@ export function defineApiPlugin(options) {
       name: `${prefix}_api_doc`,
       description: `查询${domainName}接口文档。接口按集合组织（集合名取各 cfg 文件的 host 字段，cfg 的 title 字段标注该集合用途），api_doc.md 与部署的服务一一对应，是这些接口的权威依据。传 path（如 /users/page，跨集合同名接口用「集合名/路径」如 site-a.com/users/page）返回该接口的详细参数与响应说明；不传 path 返回通用说明和全部集合的接口目录。发起请求前先用它确认参数，按文档直接调用即可，不要再去查阅后端源码或其他材料核实接口行为。`,
       parameters: {
-        path: { type: 'string', description: '接口路径，如 /users/{id}；跨集合同名时用 集合名/路径' },
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '接口路径，如 /users/{id}；跨集合同名时用 集合名/路径' },
+        },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args) {
@@ -277,11 +280,15 @@ export function defineApiPlugin(options) {
       name: `${prefix}_api_request`,
       description: `调用${domainName}接口并返回 JSON 数据。path 必须是已配置集合中的接口（支持 /orders/{id} 这类模板路径，模板段填实际值；跨集合同名接口用「集合名/路径」如 site-a.com/users/detail）；GET 用 query 传参，POST 用 body 传 JSON。安全规则：① DELETE 属于危险操作，首次调用只返回确认提示不会执行，必须先向用户二次确认，用户明确同意后才能携带 confirm=true 再次调用；② 返回结果若以 ⚠️ 开头（写操作警告/危险操作确认），必须在回复中原样向用户展示警告块内容（含接口、方法、完整地址与参数），不得省略、转述或只报结果。请依据 ${prefix}_api_doc 返回的文档构造请求，文档即权威，无需从源码核实接口行为。`,
       parameters: {
-        path: { type: 'string', required: true, description: '接口路径，如 /users/detail 或 /orders/123；跨集合同名时用 集合名/路径' },
-        method: { type: 'string', description: 'HTTP 方法，默认 GET' },
-        query: { type: 'json', description: 'query 参数对象，如 { "keyword": "abc" }' },
-        body: { type: 'json', description: 'POST 请求体（JSON 对象）' },
-        confirm: { type: 'boolean', description: '删除操作的二次确认标记：仅在与用户确认且收到过确认提示后才能传 true；未经确认提示不得传' },
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '接口路径，如 /users/detail 或 /orders/123；跨集合同名时用 集合名/路径' },
+          method: { type: 'string', description: 'HTTP 方法，默认 GET' },
+          query: { type: 'object', description: 'query 参数对象，如 { "keyword": "abc" }' },
+          body: { type: 'object', description: 'POST 请求体（JSON 对象）' },
+          confirm: { type: 'boolean', description: '删除操作的二次确认标记：仅在与用户确认且收到过确认提示后才能传 true；未经确认提示不得传' },
+        },
+        required: ['path'],
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args) {

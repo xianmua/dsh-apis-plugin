@@ -445,6 +445,65 @@ export function createRestServer({ ctx, log = () => {} }) {
         })
       }
 
+      // 工区会话列表：按工作区（cwd）、创建时间、可用性与来源筛选；q 走全文检索（游标分页），
+      // 其余条件走 filterSessions（offset/limit 分页）。with_title=1 时折叠各会话最新标题
+      if (req.method === 'GET' && path === '/workspace/sessions') {
+        const query = ctx.get('sessionQuery')
+        if (!query) throw new HttpError(503, 'sessionQuery service is not available')
+        const sp = url.searchParams
+        const tsOf = (name) => {
+          const raw = (sp.get(name) ?? '').trim()
+          if (!raw) return undefined
+          if (/^-?\d{10,}$/.test(raw)) return Number(raw)
+          const t = Date.parse(raw)
+          if (Number.isFinite(t)) return t
+          throw new HttpError(400, `${name} must be unix milliseconds or an ISO date string`)
+        }
+        const filters = []
+        const cwdRaw = sp.get('cwd')
+        if (cwdRaw !== null) {
+          const values = cwdRaw === '' ? [null] : cwdRaw.split(',').map((s) => s.trim()).filter(Boolean)
+          if (values.length) filters.push({ kind: 'cwd', values })
+        }
+        const from = tsOf('from')
+        const to = tsOf('to')
+        if (from !== undefined || to !== undefined) filters.push({ kind: 'created-at', ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) })
+        const avail = [sp.get('live') === 'true' && 'live', sp.get('persisted') === 'true' && 'persisted'].filter(Boolean)
+        if (avail.length) filters.push({ kind: 'availability', values: avail })
+        const origin = (sp.get('origin') ?? '').trim()
+        const q = (sp.get('q') ?? '').trim()
+        const withTitle = sp.get('with_title') === '1' || sp.get('with_title') === 'true'
+        const limit = Math.min(Math.max(Number(sp.get('limit')) || 50, 1), 200)
+        const shape = async (records) => {
+          const rows = records.map((r) => ({
+            id: r.header?.id,
+            title: undefined,
+            cwd: r.header?.cwd,
+            createdAt: r.header?.createdAt,
+            origin: r.header?.origin,
+            parentSession: r.header?.parentSession,
+            live: r.live,
+            persisted: r.persisted,
+          }))
+          if (withTitle && rows.length) {
+            const titles = await query.readTitleSnapshots(rows.map((r) => r.id), new AbortController().signal)
+            titles.forEach((t, i) => { rows[i].title = t.status === 'fulfilled' ? t.value.title?.title : undefined })
+          }
+          return rows
+        }
+        if (q) {
+          const cursor = (sp.get('cursor') ?? '').trim()
+          const page = await query.searchSessions({ query: q, ...(filters.length ? { sessionFilters: filters } : {}), limit, ...(cursor ? { cursor } : {}) }, new AbortController().signal)
+          return json(res, 200, { object: 'list', data: await shape(page.items), ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) })
+        }
+        const records = await query.filterSessions(filters, new AbortController().signal)
+        const rows = origin === 'subagent' ? records.filter((r) => r.header?.origin === 'subagent')
+          : origin === 'main' ? records.filter((r) => !r.header?.origin)
+          : records
+        const offset = Math.max(Number(sp.get('offset')) || 0, 0)
+        return json(res, 200, { object: 'list', data: await shape(rows.slice(offset, offset + limit)), total: rows.length, limit, offset })
+      }
+
       // 会话详情：当前模型可见面的事件流
       if (req.method === 'GET' && /^\/sessions\/[^/]+$/.test(path)) {
         const query = ctx.get('sessionQuery')
@@ -564,6 +623,37 @@ const DOCS = [
     desc: '会话列表（含活跃与已持久化），返回 id、cwd、createdAt、live、persisted。',
     en: { desc: 'Session list (live and persisted), returns id, cwd, createdAt, live, persisted.' },
     curl: `curl __BASE__/sessions`,
+  },
+  {
+    method: 'GET', path: '/workspace/sessions',
+    desc: '工区会话列表：按工作区、创建时间、可用性等条件筛选会话。q 走全文检索（游标分页 nextCursor），其余条件走精确过滤（offset/limit 分页，返回 total）。带 with_title=1 时附加各会话最新标题。',
+    en: {
+      desc: 'Workspace session list: filter sessions by workspace, creation time and availability. q performs full-text search (cursor pagination via nextCursor); other conditions are exact filters (offset/limit pagination, total returned). with_title=1 attaches each session\'s latest title.',
+      params: [
+        ['cwd', 'Optional. Workspace directory exact match; comma-separated for OR matching; empty string matches sessions without cwd'],
+        ['from / to', 'Optional. created-at inclusive range, unix milliseconds or ISO date string'],
+        ['live / persisted', 'Optional. "true" to require the corresponding availability source'],
+        ['origin', 'Optional. "subagent" only subagents, "main" only top-level sessions'],
+        ['q', 'Optional. Full-text query over session events, ranked by strongest match'],
+        ['with_title', 'Optional. "1"/"true" to fold and attach each session\'s latest title'],
+        ['limit', 'Optional. Page size, default 50, max 200'],
+        ['offset', 'Optional. Offset for exact-filter mode (ignored with q)'],
+        ['cursor', 'Optional. Opaque nextCursor from a previous q search page'],
+      ],
+    },
+    params: [
+      ['cwd', '可选。工作区目录精确匹配，逗号分隔多个做 OR 匹配；空字符串匹配无 cwd 的会话'],
+      ['from / to', '可选。创建时间闭区间，Unix 毫秒或 ISO 日期字符串'],
+      ['live / persisted', '可选。传 "true" 要求具备对应可用性来源'],
+      ['origin', '可选。"subagent" 仅子代理会话，"main" 仅顶层会话'],
+      ['q', '可选。会话事件全文检索，按最强命中排序'],
+      ['with_title', '可选。传 "1"/"true" 时折叠并附加各会话最新标题'],
+      ['limit', '可选。每页条数，默认 50，上限 200'],
+      ['offset', '可选。精确过滤模式的偏移量（q 模式忽略）'],
+      ['cursor', '可选。上一次 q 检索返回的 nextCursor 续页'],
+    ],
+    resp: `{ "object": "list", "data": [{ "id": "session-…", "title": "修复登录问题", "cwd": "/home/u/proj", "createdAt": 1766000000000, "origin": null, "parentSession": null, "live": true, "persisted": true }], "total": 3, "limit": 50, "offset": 0 }`,
+    curl: `curl "__BASE__/workspace/sessions?cwd=/home/u/proj&from=2026-12-01&with_title=1"`,
   },
   {
     method: 'GET', path: '/sessions/:id',
